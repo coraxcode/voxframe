@@ -1,19 +1,18 @@
+
 /*
  * voxframe.c
  *
- * Single-file Linux/X11 program for i3wm + picom:
- * - transparent floating PNG avatar overlay
- * - microphone-driven idle/talk frame switching
- * - interactive microphone picker with -m
- * - optional second bank
- * - Ctrl+drag on the upper-left corner to move the overlay
- * - local keys 1/2/F1/F2 and global X11 hotkeys Ctrl+1/Ctrl+2/Ctrl+F1/Ctrl+F2
- * - ncurses status UI
- * - -v 0..10 controls return speed to img1 (0 instant, 10 slowest)
+ * Professional single-file Linux/X11 avatar overlay for i3wm + picom.
+ *
+ * Fixes in this revision:
+ * - PNG rendering fixed
+ * - GIF rendering path tightened
+ * - Media are loaded AFTER all args are parsed, so -s works no matter where it appears
+ * - X11 upload uses explicit byte packing instead of assuming server pixel layout
  *
  * Build:
  *   gcc -O2 -Wall -Wextra -pedantic -std=c11 voxframe.c -o voxframe \
- *       -lX11 -lXext -lpng -lpulse-simple -lpulse -lncurses -lm -lpthread
+ *       -lX11 -lXext -lpng -lgif -lpulse-simple -lpulse -lncurses -lm -lpthread
  */
 
 #define _POSIX_C_SOURCE 200809L
@@ -24,6 +23,7 @@
 #include <X11/keysym.h>
 #include <X11/extensions/shape.h>
 #include <curses.h>
+#include <gif_lib.h>
 #include <math.h>
 #include <png.h>
 #include <pulse/error.h>
@@ -35,57 +35,63 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <time.h>
 #include <unistd.h>
 
 #define APP_NAME "voxframe"
+
 #define MAX_BANKS 2
+#define MAX_MEDIA_PER_GROUP 3
 #define MAX_MIC_DEVICES 64
+#define MAX_PATH_LEN 1024
+
 #define DEFAULT_BOX_SIZE 500
 #define DEFAULT_THRESHOLD 0.018
-#define DEFAULT_RETURN_SPEED 3
+#define DEFAULT_RETURN_SPEED 2
+
 #define AUDIO_RATE 16000
 #define AUDIO_CHANNELS 1
-#define AUDIO_FRAME_SAMPLES 256
+#define AUDIO_FRAME_SAMPLES 128
 #define AUDIO_ATTACK_FRAMES 1
+
 #define DRAG_HANDLE_SIZE 18
 #define WINDOW_MARGIN 20
-#define UI_SLEEP_NS 10000000L
+#define LOOP_SLEEP_NS 5000000L
+
+#define DEFAULT_TALK_ALT_CHANCE 25
 
 typedef struct {
-    unsigned int w;
-    unsigned int h;
-    uint32_t *rgba; /* 0xAARRGGBB */
-    char path[1024];
-} Image;
+    uint32_t *pixels; /* 0xAARRGGBB */
+    unsigned int delay_ms;
+} RawFrame;
 
 typedef struct {
-    uint32_t *idle_frame;
-    uint32_t *talk_frame;
-    bool prepared;
-} PreparedFrames;
+    int frame_count;
+    unsigned int width;
+    unsigned int height;
+    RawFrame *frames;
+    char path[MAX_PATH_LEN];
+} RawMedia;
 
 typedef struct {
-    Image idle;
-    Image talk;
-    PreparedFrames prepared;
+    int frame_count;
+    int box_size;
+    uint32_t **frames;          /* each pixel = 0xAARRGGBB */
+    unsigned int *delays_ms;
+    char path[MAX_PATH_LEN];
+} PreparedMedia;
+
+typedef struct {
+    PreparedMedia items[MAX_MEDIA_PER_GROUP];
+    int count;
+} MediaGroup;
+
+typedef struct {
+    MediaGroup idle;
+    MediaGroup talk;
     bool ready;
 } Bank;
-
-typedef struct {
-    int box_size;
-    char *device_name;
-    double threshold;
-    int return_speed;
-    bool interactive_mic_select;
-    Bank banks[MAX_BANKS];
-    int bank_count;
-} Config;
-
-typedef struct {
-    char name[512];
-    char extra[512];
-} MicDevice;
 
 typedef struct {
     Display *dpy;
@@ -97,8 +103,6 @@ typedef struct {
     int depth;
     Colormap colormap;
     Atom wm_delete;
-    Atom net_wm_state;
-    Atom net_wm_window_type;
     int screen_w;
     int screen_h;
     int box_size;
@@ -112,8 +116,46 @@ typedef struct {
     int drag_start_win_y;
 } X11State;
 
+typedef enum {
+    AVATAR_IDLE = 0,
+    AVATAR_TALK = 1,
+    AVATAR_SHOUT = 2
+} AvatarState;
+
+typedef struct {
+    char name[512];
+    char extra[512];
+} MicDevice;
+
+typedef struct {
+    /* final config */
+    int box_size;
+    char *device_name;
+    double threshold;
+    double shout_threshold;
+    int return_speed;
+    bool interactive_mic_select;
+
+    Bank banks[MAX_BANKS];
+    int bank_count;
+    MediaGroup shout;
+} Config;
+
+typedef struct {
+    /* parsed file lists before media loading */
+    char *bank1_paths[3];
+    int bank1_count;
+
+    char *shout_paths[2];
+    int shout_count;
+
+    char *bank2_paths[2];
+    int bank2_count;
+} ParsedPaths;
+
 typedef struct {
     Config cfg;
+    ParsedPaths parsed;
     X11State x11;
 
     pthread_t audio_thread;
@@ -121,17 +163,32 @@ typedef struct {
     volatile sig_atomic_t running;
 
     int active_bank;
-    bool speaking;
+    AvatarState state;
+    AvatarState prev_state;
+    unsigned int below_counter;
+    unsigned int release_frames;
+
+    int active_talk_variant;
+    int active_shout_variant;
+
+    int anim_frame_index;
+    uint64_t next_frame_deadline_ms;
     bool redraw_needed;
+
     double current_level;
     double peak_level;
     unsigned long frames_seen;
-    unsigned int below_counter;
-    unsigned int release_frames;
+
     char status[256];
 } App;
 
 static App g_app;
+
+static uint64_t now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000ULL);
+}
 
 static int clamp_int(int v, int lo, int hi) {
     if (v < lo) return lo;
@@ -141,8 +198,9 @@ static int clamp_int(int v, int lo, int hi) {
 
 static unsigned int compute_release_frames_from_speed(int speed) {
     speed = clamp_int(speed, 0, 10);
-    /* 256 samples @ 16 kHz = ~16 ms/frame. 0..10 => 0..12 frames (~0..192 ms). */
-    static const unsigned int table[11] = {0, 1, 2, 3, 4, 5, 6, 8, 9, 11, 12};
+    static const unsigned int table[11] = {
+        0, 1, 2, 3, 4, 5, 6, 8, 10, 12, 14
+    };
     return table[speed];
 }
 
@@ -157,7 +215,6 @@ static int parse_size(const char *s) {
     char *end = NULL;
     long v = strtol(s, &end, 10);
     if (end && strcmp(end, "px") == 0) {
-        /* okay */
     } else if (end && *end != '\0') {
         return -1;
     }
@@ -165,27 +222,85 @@ static int parse_size(const char *s) {
     return (int)v;
 }
 
-static void free_image(Image *img) {
-    if (!img) return;
-    free(img->rgba);
-    img->rgba = NULL;
-    img->w = 0;
-    img->h = 0;
-    img->path[0] = '\0';
+static bool is_option_token(const char *s) {
+    return s && s[0] == '-' && s[1] != '\0';
 }
 
-static void free_prepared(PreparedFrames *p) {
-    if (!p) return;
-    free(p->idle_frame);
-    free(p->talk_frame);
-    p->idle_frame = NULL;
-    p->talk_frame = NULL;
-    p->prepared = false;
+static bool has_suffix_ci(const char *s, const char *suffix) {
+    if (!s || !suffix) return false;
+    size_t ls = strlen(s), lf = strlen(suffix);
+    if (lf > ls) return false;
+    return strcasecmp(s + (ls - lf), suffix) == 0;
 }
 
-static bool load_png_rgba(const char *path, Image *out) {
-    if (!path || !out) return false;
+static void free_raw_media(RawMedia *m) {
+    if (!m) return;
+    if (m->frames) {
+        for (int i = 0; i < m->frame_count; ++i) free(m->frames[i].pixels);
+    }
+    free(m->frames);
+    memset(m, 0, sizeof(*m));
+}
 
+static void free_prepared_media(PreparedMedia *m) {
+    if (!m) return;
+    if (m->frames) {
+        for (int i = 0; i < m->frame_count; ++i) free(m->frames[i]);
+    }
+    free(m->frames);
+    free(m->delays_ms);
+    memset(m, 0, sizeof(*m));
+}
+
+static void free_media_group(MediaGroup *g) {
+    if (!g) return;
+    for (int i = 0; i < g->count; ++i) free_prepared_media(&g->items[i]);
+    memset(g, 0, sizeof(*g));
+}
+
+static void free_bank(Bank *b) {
+    free_media_group(&b->idle);
+    free_media_group(&b->talk);
+    b->ready = false;
+}
+
+static bool sniff_media_type(const char *path, bool *is_png, bool *is_gif) {
+    *is_png = false;
+    *is_gif = false;
+
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return false;
+
+    unsigned char hdr[8] = {0};
+    size_t n = fread(hdr, 1, sizeof(hdr), fp);
+    fclose(fp);
+
+    if (n >= 8 &&
+        hdr[0] == 0x89 && hdr[1] == 0x50 && hdr[2] == 0x4E && hdr[3] == 0x47 &&
+        hdr[4] == 0x0D && hdr[5] == 0x0A && hdr[6] == 0x1A && hdr[7] == 0x0A) {
+        *is_png = true;
+        return true;
+    }
+
+    if (n >= 6 &&
+        hdr[0] == 'G' && hdr[1] == 'I' && hdr[2] == 'F' &&
+        hdr[3] == '8' && (hdr[4] == '7' || hdr[4] == '9') && hdr[5] == 'a') {
+        *is_gif = true;
+        return true;
+    }
+
+    if (has_suffix_ci(path, ".png")) {
+        *is_png = true;
+        return true;
+    }
+    if (has_suffix_ci(path, ".gif")) {
+        *is_gif = true;
+        return true;
+    }
+    return false;
+}
+
+static bool load_png_media(const char *path, RawMedia *out) {
     FILE *fp = fopen(path, "rb");
     if (!fp) {
         fprintf(stderr, "Cannot open PNG: %s\n", path);
@@ -257,10 +372,9 @@ static bool load_png_rgba(const char *path, Image *out) {
         for (png_uint_32 x = 0; x < w; ++x) {
             png_bytep px = &row[x * 4];
             uint8_t r = px[0], g = px[1], b = px[2], a = px[3];
-            rgba[(size_t)y * w + x] = ((uint32_t)a << 24) |
-                                      ((uint32_t)r << 16) |
-                                      ((uint32_t)g << 8) |
-                                      (uint32_t)b;
+            rgba[(size_t)y * (size_t)w + (size_t)x] =
+                ((uint32_t)a << 24) | ((uint32_t)r << 16) |
+                ((uint32_t)g << 8) | (uint32_t)b;
         }
     }
 
@@ -269,12 +383,249 @@ static bool load_png_rgba(const char *path, Image *out) {
     free(rows);
     free(raw);
 
-    free_image(out);
-    out->w = (unsigned int)w;
-    out->h = (unsigned int)h;
-    out->rgba = rgba;
+    memset(out, 0, sizeof(*out));
+    out->frame_count = 1;
+    out->width = (unsigned int)w;
+    out->height = (unsigned int)h;
+    out->frames = calloc(1, sizeof(RawFrame));
+    if (!out->frames) {
+        free(rgba);
+        return false;
+    }
+    out->frames[0].pixels = rgba;
+    out->frames[0].delay_ms = 100;
     snprintf(out->path, sizeof(out->path), "%s", path);
     return true;
+}
+
+static uint32_t gif_color_to_rgba(const GifColorType *c, uint8_t a) {
+    return ((uint32_t)a << 24) |
+           ((uint32_t)c->Red << 16) |
+           ((uint32_t)c->Green << 8) |
+           (uint32_t)c->Blue;
+}
+
+static void blend_gif_frame(uint32_t *dst_canvas,
+                            const SavedImage *img,
+                            const ColorMapObject *cmap,
+                            int canvas_w,
+                            int canvas_h,
+                            int transparent_index) {
+    int left = img->ImageDesc.Left;
+    int top = img->ImageDesc.Top;
+    int w = img->ImageDesc.Width;
+    int h = img->ImageDesc.Height;
+    if (!cmap) return;
+
+    const GifByteType *src = img->RasterBits;
+    for (int y = 0; y < h; ++y) {
+        int cy = top + y;
+        if (cy < 0 || cy >= canvas_h) continue;
+        for (int x = 0; x < w; ++x) {
+            int cx = left + x;
+            if (cx < 0 || cx >= canvas_w) continue;
+            int idx = src[y * w + x];
+            if (idx == transparent_index) continue;
+            if (idx < 0 || idx >= cmap->ColorCount) continue;
+            dst_canvas[(size_t)cy * (size_t)canvas_w + (size_t)cx] =
+                gif_color_to_rgba(&cmap->Colors[idx], 255);
+        }
+    }
+}
+
+static void clear_gif_rect(uint32_t *canvas, int canvas_w, int canvas_h,
+                           int left, int top, int w, int h) {
+    for (int y = 0; y < h; ++y) {
+        int cy = top + y;
+        if (cy < 0 || cy >= canvas_h) continue;
+        for (int x = 0; x < w; ++x) {
+            int cx = left + x;
+            if (cx < 0 || cx >= canvas_w) continue;
+            canvas[(size_t)cy * (size_t)canvas_w + (size_t)cx] = 0x00000000;
+        }
+    }
+}
+
+static bool load_gif_media(const char *path, RawMedia *out) {
+    int error = 0;
+    GifFileType *gif = DGifOpenFileName(path, &error);
+    if (!gif) {
+        fprintf(stderr, "Cannot open GIF: %s\n", path);
+        return false;
+    }
+    if (DGifSlurp(gif) == GIF_ERROR) {
+        DGifCloseFile(gif, &error);
+        fprintf(stderr, "Cannot decode GIF: %s\n", path);
+        return false;
+    }
+
+    int canvas_w = gif->SWidth;
+    int canvas_h = gif->SHeight;
+    if (canvas_w <= 0 || canvas_h <= 0 || gif->ImageCount <= 0) {
+        DGifCloseFile(gif, &error);
+        return false;
+    }
+
+    memset(out, 0, sizeof(*out));
+    out->frame_count = gif->ImageCount;
+    out->width = (unsigned int)canvas_w;
+    out->height = (unsigned int)canvas_h;
+    out->frames = calloc((size_t)out->frame_count, sizeof(RawFrame));
+    if (!out->frames) {
+        DGifCloseFile(gif, &error);
+        return false;
+    }
+
+    uint32_t *canvas = calloc((size_t)canvas_w * (size_t)canvas_h, sizeof(uint32_t));
+    uint32_t *before = calloc((size_t)canvas_w * (size_t)canvas_h, sizeof(uint32_t));
+    if (!canvas || !before) {
+        free(canvas);
+        free(before);
+        free_raw_media(out);
+        DGifCloseFile(gif, &error);
+        return false;
+    }
+
+    for (int fi = 0; fi < gif->ImageCount; ++fi) {
+        SavedImage *img = &gif->SavedImages[fi];
+        GraphicsControlBlock gcb;
+        int transparent_index = NO_TRANSPARENT_COLOR;
+        int disposal = DISPOSAL_UNSPECIFIED;
+        unsigned int delay_ms = 100;
+
+        if (DGifSavedExtensionToGCB(gif, fi, &gcb) == GIF_OK) {
+            transparent_index = gcb.TransparentColor;
+            disposal = gcb.DisposalMode;
+            delay_ms = (gcb.DelayTime > 1 ? (unsigned int)gcb.DelayTime * 10U : 100U);
+        }
+
+        memcpy(before, canvas, (size_t)canvas_w * (size_t)canvas_h * sizeof(uint32_t));
+
+        ColorMapObject *cmap = img->ImageDesc.ColorMap ? img->ImageDesc.ColorMap : gif->SColorMap;
+        blend_gif_frame(canvas, img, cmap, canvas_w, canvas_h, transparent_index);
+
+        out->frames[fi].pixels = malloc((size_t)canvas_w * (size_t)canvas_h * sizeof(uint32_t));
+        if (!out->frames[fi].pixels) {
+            free(canvas);
+            free(before);
+            free_raw_media(out);
+            DGifCloseFile(gif, &error);
+            return false;
+        }
+        memcpy(out->frames[fi].pixels, canvas,
+               (size_t)canvas_w * (size_t)canvas_h * sizeof(uint32_t));
+        out->frames[fi].delay_ms = delay_ms;
+
+        if (disposal == DISPOSE_BACKGROUND) {
+            clear_gif_rect(canvas, canvas_w, canvas_h,
+                           img->ImageDesc.Left, img->ImageDesc.Top,
+                           img->ImageDesc.Width, img->ImageDesc.Height);
+        } else if (disposal == DISPOSE_PREVIOUS) {
+            memcpy(canvas, before, (size_t)canvas_w * (size_t)canvas_h * sizeof(uint32_t));
+        }
+    }
+
+    free(canvas);
+    free(before);
+    snprintf(out->path, sizeof(out->path), "%s", path);
+    DGifCloseFile(gif, &error);
+    return true;
+}
+
+static bool load_media_auto(const char *path, RawMedia *out) {
+    bool is_png = false, is_gif = false;
+    if (!sniff_media_type(path, &is_png, &is_gif)) {
+        fprintf(stderr, "Unsupported media type: %s (only PNG and GIF)\n", path);
+        return false;
+    }
+    if (is_png) return load_png_media(path, out);
+    if (is_gif) return load_gif_media(path, out);
+    return false;
+}
+
+static void scale_frame_centered(const uint32_t *src, int src_w, int src_h,
+                                 uint32_t *dst, int box_size) {
+    memset(dst, 0, (size_t)box_size * (size_t)box_size * sizeof(*dst));
+    if (!src || src_w <= 0 || src_h <= 0) return;
+
+    double sx = (double)box_size / (double)src_w;
+    double sy = (double)box_size / (double)src_h;
+    double scale = (sx < sy) ? sx : sy;
+    if (scale > 1.0) scale = 1.0;
+
+    int out_w = (int)floor((double)src_w * scale + 0.5);
+    int out_h = (int)floor((double)src_h * scale + 0.5);
+    if (out_w < 1) out_w = 1;
+    if (out_h < 1) out_h = 1;
+
+    int off_x = (box_size - out_w) / 2;
+    int off_y = (box_size - out_h) / 2;
+
+    for (int y = 0; y < out_h; ++y) {
+        int src_y = (int)((double)y / scale);
+        if (src_y >= src_h) src_y = src_h - 1;
+        uint32_t *dst_row = dst + (size_t)(off_y + y) * (size_t)box_size + (size_t)off_x;
+        const uint32_t *src_row = src + (size_t)src_y * (size_t)src_w;
+        for (int x = 0; x < out_w; ++x) {
+            int src_x = (int)((double)x / scale);
+            if (src_x >= src_w) src_x = src_w - 1;
+            dst_row[x] = src_row[src_x];
+        }
+    }
+}
+
+static bool prepare_media(const RawMedia *raw, int box_size, PreparedMedia *out) {
+    memset(out, 0, sizeof(*out));
+    out->frame_count = raw->frame_count;
+    out->box_size = box_size;
+    snprintf(out->path, sizeof(out->path), "%s", raw->path);
+
+    out->frames = calloc((size_t)raw->frame_count, sizeof(uint32_t *));
+    out->delays_ms = calloc((size_t)raw->frame_count, sizeof(unsigned int));
+    if (!out->frames || !out->delays_ms) {
+        free_prepared_media(out);
+        return false;
+    }
+
+    for (int i = 0; i < raw->frame_count; ++i) {
+        out->frames[i] = calloc((size_t)box_size * (size_t)box_size, sizeof(uint32_t));
+        if (!out->frames[i]) {
+            free_prepared_media(out);
+            return false;
+        }
+        scale_frame_centered(raw->frames[i].pixels, (int)raw->width, (int)raw->height,
+                             out->frames[i], box_size);
+        out->delays_ms[i] = raw->frames[i].delay_ms ? raw->frames[i].delay_ms : 100;
+    }
+    return true;
+}
+
+static bool append_media_to_group(MediaGroup *group, const char *path, int box_size) {
+    if (group->count >= MAX_MEDIA_PER_GROUP) {
+        fprintf(stderr, "Too many media files in one group: %s\n", path);
+        return false;
+    }
+    RawMedia raw;
+    if (!load_media_auto(path, &raw)) return false;
+
+    bool ok = prepare_media(&raw, box_size, &group->items[group->count]);
+    free_raw_media(&raw);
+    if (!ok) {
+        fprintf(stderr, "Could not prepare media: %s\n", path);
+        return false;
+    }
+    group->count++;
+    return true;
+}
+
+static int collect_media_args(int argc, char **argv, int start_index, int max_count, char **out_paths) {
+    int count = 0;
+    int i = start_index;
+    while (i < argc && count < max_count && !is_option_token(argv[i])) {
+        out_paths[count++] = argv[i];
+        i++;
+    }
+    return count;
 }
 
 static Visual *find_argb_visual(Display *dpy, int screen, int *depth_out) {
@@ -295,81 +646,15 @@ static Visual *find_argb_visual(Display *dpy, int screen, int *depth_out) {
             break;
         }
     }
-
     if (best && depth_out) *depth_out = best_depth;
     XFree(infos);
     return best;
 }
 
-static void blit_scaled_centered(const Image *img, uint32_t *dst, int box_size) {
-    size_t total = (size_t)box_size * (size_t)box_size;
-    memset(dst, 0, total * sizeof(*dst));
-
-    if (!img || !img->rgba || img->w == 0 || img->h == 0) return;
-
-    double sx = (double)box_size / (double)img->w;
-    double sy = (double)box_size / (double)img->h;
-    double scale = sx < sy ? sx : sy;
-    if (scale > 1.0) scale = 1.0;
-
-    int out_w = (int)floor((double)img->w * scale + 0.5);
-    int out_h = (int)floor((double)img->h * scale + 0.5);
-    if (out_w < 1) out_w = 1;
-    if (out_h < 1) out_h = 1;
-
-    int off_x = (box_size - out_w) / 2;
-    int off_y = (box_size - out_h) / 2;
-
-    for (int y = 0; y < out_h; ++y) {
-        int src_y = (int)((double)y / scale);
-        if (src_y >= (int)img->h) src_y = (int)img->h - 1;
-        uint32_t *dst_row = dst + (size_t)(off_y + y) * (size_t)box_size + off_x;
-        const uint32_t *src_row = img->rgba + (size_t)src_y * img->w;
-        for (int x = 0; x < out_w; ++x) {
-            int src_x = (int)((double)x / scale);
-            if (src_x >= (int)img->w) src_x = (int)img->w - 1;
-            dst_row[x] = src_row[src_x];
-        }
-    }
-}
-
-static bool prepare_bank_frames(Bank *bank, int box_size) {
-    if (!bank || !bank->ready) return false;
-
-    free_prepared(&bank->prepared);
-
-    size_t pixels = (size_t)box_size * (size_t)box_size;
-    bank->prepared.idle_frame = calloc(pixels, sizeof(uint32_t));
-    bank->prepared.talk_frame = calloc(pixels, sizeof(uint32_t));
-    if (!bank->prepared.idle_frame || !bank->prepared.talk_frame) {
-        free_prepared(&bank->prepared);
-        return false;
-    }
-
-    blit_scaled_centered(&bank->idle, bank->prepared.idle_frame, box_size);
-    blit_scaled_centered(&bank->talk, bank->prepared.talk_frame, box_size);
-    bank->prepared.prepared = true;
-    return true;
-}
-
-static bool prepare_all_frames(App *app) {
-    for (int i = 0; i < app->cfg.bank_count; ++i) {
-        if (app->cfg.banks[i].ready && !prepare_bank_frames(&app->cfg.banks[i], app->cfg.box_size)) {
-            return false;
-        }
-    }
-    return true;
-}
-
 static void update_input_shape(X11State *x) {
     if (!x->shape_available || !x->dpy || !x->win) return;
 
-    XRectangle rect;
-    rect.x = 0;
-    rect.y = 0;
-    rect.width = DRAG_HANDLE_SIZE;
-    rect.height = DRAG_HANDLE_SIZE;
-
+    XRectangle rect = {0, 0, DRAG_HANDLE_SIZE, DRAG_HANDLE_SIZE};
     Region r = XCreateRegion();
     XUnionRectWithRegion(&rect, r, r);
     XShapeCombineRegion(x->dpy, x->win, ShapeInput, 0, 0, r, ShapeSet);
@@ -379,7 +664,6 @@ static void update_input_shape(X11State *x) {
 static void grab_one_hotkey(Display *dpy, Window root, KeySym ks, unsigned int mods) {
     KeyCode kc = XKeysymToKeycode(dpy, ks);
     if (!kc) return;
-
     const unsigned int extra_masks[] = {0, LockMask, Mod2Mask, LockMask | Mod2Mask};
     for (size_t i = 0; i < sizeof(extra_masks) / sizeof(extra_masks[0]); ++i) {
         XGrabKey(dpy, (int)kc, mods | extra_masks[i], root, False, GrabModeAsync, GrabModeAsync);
@@ -397,7 +681,6 @@ static void register_global_hotkeys(X11State *x) {
 static void unregister_global_hotkeys(X11State *x) {
     const KeySym keys[] = {XK_1, XK_2, XK_F1, XK_F2};
     const unsigned int extra_masks[] = {0, LockMask, Mod2Mask, LockMask | Mod2Mask};
-
     for (size_t k = 0; k < sizeof(keys) / sizeof(keys[0]); ++k) {
         KeyCode kc = XKeysymToKeycode(x->dpy, keys[k]);
         if (!kc) continue;
@@ -440,23 +723,21 @@ static bool x11_init(App *app) {
     attr.border_pixel = 0;
     attr.background_pixel = 0;
     attr.override_redirect = True;
-    attr.event_mask = ExposureMask | StructureNotifyMask | ButtonPressMask |
-                      ButtonReleaseMask | PointerMotionMask;
+    attr.event_mask = ExposureMask | StructureNotifyMask | KeyPressMask |
+                      ButtonPressMask | ButtonReleaseMask | PointerMotionMask;
 
     x->win_x = x->screen_w - x->box_size - WINDOW_MARGIN;
     x->win_y = WINDOW_MARGIN;
     if (x->win_x < 0) x->win_x = 0;
 
-    x->win = XCreateWindow(x->dpy, x->root,
-                           x->win_x, x->win_y,
-                           (unsigned int)x->box_size,
-                           (unsigned int)x->box_size,
-                           0,
-                           x->depth,
-                           InputOutput,
-                           x->visual,
-                           CWColormap | CWBorderPixel | CWBackPixel | CWOverrideRedirect | CWEventMask,
-                           &attr);
+    x->win = XCreateWindow(
+        x->dpy, x->root,
+        x->win_x, x->win_y,
+        (unsigned int)x->box_size, (unsigned int)x->box_size,
+        0, x->depth, InputOutput, x->visual,
+        CWColormap | CWBorderPixel | CWBackPixel | CWOverrideRedirect | CWEventMask,
+        &attr
+    );
     if (!x->win) {
         set_status(app, "Cannot create X11 window");
         XFreeColormap(x->dpy, x->colormap);
@@ -468,19 +749,18 @@ static bool x11_init(App *app) {
     x->gc = XCreateGC(x->dpy, x->win, 0, NULL);
     XStoreName(x->dpy, x->win, APP_NAME);
 
-    x->net_wm_state = XInternAtom(x->dpy, "_NET_WM_STATE", False);
-    x->net_wm_window_type = XInternAtom(x->dpy, "_NET_WM_WINDOW_TYPE", False);
-
+    Atom net_wm_state = XInternAtom(x->dpy, "_NET_WM_STATE", False);
+    Atom net_wm_window_type = XInternAtom(x->dpy, "_NET_WM_WINDOW_TYPE", False);
     Atom states[3];
     int state_count = 0;
     states[state_count++] = XInternAtom(x->dpy, "_NET_WM_STATE_ABOVE", False);
     states[state_count++] = XInternAtom(x->dpy, "_NET_WM_STATE_SKIP_TASKBAR", False);
     states[state_count++] = XInternAtom(x->dpy, "_NET_WM_STATE_SKIP_PAGER", False);
-    XChangeProperty(x->dpy, x->win, x->net_wm_state, XA_ATOM, 32,
+    XChangeProperty(x->dpy, x->win, net_wm_state, XA_ATOM, 32,
                     PropModeReplace, (unsigned char *)states, state_count);
 
     Atom win_type = XInternAtom(x->dpy, "_NET_WM_WINDOW_TYPE_DOCK", False);
-    XChangeProperty(x->dpy, x->win, x->net_wm_window_type, XA_ATOM, 32,
+    XChangeProperty(x->dpy, x->win, net_wm_window_type, XA_ATOM, 32,
                     PropModeReplace, (unsigned char *)&win_type, 1);
 
     Atom bypass_atom = XInternAtom(x->dpy, "_NET_WM_BYPASS_COMPOSITOR", False);
@@ -491,8 +771,7 @@ static bool x11_init(App *app) {
     x->wm_delete = XInternAtom(x->dpy, "WM_DELETE_WINDOW", False);
     XSetWMProtocols(x->dpy, x->win, &x->wm_delete, 1);
 
-    int shape_event_base = 0;
-    int shape_error_base = 0;
+    int shape_event_base = 0, shape_error_base = 0;
     x->shape_available = XShapeQueryExtension(x->dpy, &shape_event_base, &shape_error_base);
     update_input_shape(x);
 
@@ -507,51 +786,12 @@ static bool x11_init(App *app) {
 static void x11_shutdown(App *app) {
     X11State *x = &app->x11;
     if (!x->dpy) return;
-
     unregister_global_hotkeys(x);
     if (x->gc) XFreeGC(x->dpy, x->gc);
     if (x->win) XDestroyWindow(x->dpy, x->win);
     if (x->colormap) XFreeColormap(x->dpy, x->colormap);
     XCloseDisplay(x->dpy);
     memset(x, 0, sizeof(*x));
-}
-
-static const uint32_t *current_frame_locked(App *app) {
-    if (app->active_bank < 0 || app->active_bank >= app->cfg.bank_count) return NULL;
-    Bank *b = &app->cfg.banks[app->active_bank];
-    if (!b->ready || !b->prepared.prepared) return NULL;
-    return app->speaking ? b->prepared.talk_frame : b->prepared.idle_frame;
-}
-
-static void render_current_frame(App *app) {
-    X11State *x = &app->x11;
-    if (!x->dpy || !x->win) return;
-
-    const uint32_t *pixels = NULL;
-    pthread_mutex_lock(&app->lock);
-    pixels = current_frame_locked(app);
-    app->redraw_needed = false;
-    pthread_mutex_unlock(&app->lock);
-    if (!pixels) return;
-
-    XImage *xi = XCreateImage(x->dpy, x->visual, (unsigned int)x->depth, ZPixmap,
-                              0, (char *)pixels,
-                              (unsigned int)x->box_size, (unsigned int)x->box_size,
-                              32, 0);
-    if (!xi) return;
-
-    XPutImage(x->dpy, x->win, x->gc, xi, 0, 0, 0, 0,
-              (unsigned int)x->box_size, (unsigned int)x->box_size);
-    XFlush(x->dpy);
-
-    xi->data = NULL;
-    XDestroyImage(xi);
-}
-
-static void request_redraw(App *app) {
-    pthread_mutex_lock(&app->lock);
-    app->redraw_needed = true;
-    pthread_mutex_unlock(&app->lock);
 }
 
 static void move_window_clamped(X11State *x, int new_x, int new_y) {
@@ -569,27 +809,156 @@ static void move_window_clamped(X11State *x, int new_x, int new_y) {
     XFlush(x->dpy);
 }
 
+static int random_percent(void) {
+    return rand() % 100;
+}
+
+static int choose_variant_index(int count, int alt_chance_percent) {
+    if (count <= 0) return 0;
+    if (count == 1) return 0;
+    if (count == 2) return (random_percent() < alt_chance_percent) ? 1 : 0;
+    int r = random_percent();
+    if (r < alt_chance_percent) return 1;
+    if (r < alt_chance_percent * 2) return 2;
+    return 0;
+}
+
+static PreparedMedia *get_current_media_locked(App *app) {
+    if (app->state == AVATAR_SHOUT && app->cfg.shout.count > 0) {
+        int idx = clamp_int(app->active_shout_variant, 0, app->cfg.shout.count - 1);
+        return &app->cfg.shout.items[idx];
+    }
+
+    if (app->active_bank < 0 || app->active_bank >= app->cfg.bank_count) return NULL;
+    Bank *b = &app->cfg.banks[app->active_bank];
+    if (!b->ready) return NULL;
+
+    if (app->state == AVATAR_IDLE) {
+        if (b->idle.count <= 0) return NULL;
+        return &b->idle.items[0];
+    }
+
+    if (b->talk.count <= 0) {
+        if (b->idle.count <= 0) return NULL;
+        return &b->idle.items[0];
+    }
+
+    int idx = clamp_int(app->active_talk_variant, 0, b->talk.count - 1);
+    return &b->talk.items[idx];
+}
+
+static void reset_animation_locked(App *app) {
+    app->anim_frame_index = 0;
+    PreparedMedia *m = get_current_media_locked(app);
+    uint64_t now = now_ms();
+    unsigned int delay = 100;
+    if (m && m->frame_count > 0 && m->delays_ms) {
+        delay = m->delays_ms[0] ? m->delays_ms[0] : 100;
+    }
+    app->next_frame_deadline_ms = now + delay;
+}
+
+static void on_state_changed_locked(App *app) {
+    if (app->state == AVATAR_TALK) {
+        Bank *b = &app->cfg.banks[app->active_bank];
+        app->active_talk_variant = choose_variant_index(b->talk.count, DEFAULT_TALK_ALT_CHANCE);
+    } else if (app->state == AVATAR_SHOUT) {
+        app->active_shout_variant = choose_variant_index(app->cfg.shout.count, 50);
+    }
+    reset_animation_locked(app);
+    app->redraw_needed = true;
+}
+
+/* Explicit byte packing for X11 upload.
+ * Input pixels are 0xAARRGGBB.
+ * For the common little-endian Xorg path this produces bytes B,G,R,A in memory.
+ */
+static unsigned char *build_x11_upload_buffer(const uint32_t *src, int w, int h) {
+    size_t n = (size_t)w * (size_t)h;
+    unsigned char *buf = malloc(n * 4);
+    if (!buf) return NULL;
+
+    for (size_t i = 0; i < n; ++i) {
+        uint32_t p = src[i];
+        uint8_t a = (uint8_t)((p >> 24) & 0xFF);
+        uint8_t r = (uint8_t)((p >> 16) & 0xFF);
+        uint8_t g = (uint8_t)((p >> 8) & 0xFF);
+        uint8_t b = (uint8_t)(p & 0xFF);
+
+        if (ImageByteOrder(g_app.x11.dpy) == LSBFirst) {
+            buf[i * 4 + 0] = b;
+            buf[i * 4 + 1] = g;
+            buf[i * 4 + 2] = r;
+            buf[i * 4 + 3] = a;
+        } else {
+            buf[i * 4 + 0] = a;
+            buf[i * 4 + 1] = r;
+            buf[i * 4 + 2] = g;
+            buf[i * 4 + 3] = b;
+        }
+    }
+    return buf;
+}
+
+static void render_current_frame(App *app) {
+    X11State *x = &app->x11;
+    if (!x->dpy || !x->win) return;
+
+    const uint32_t *pixels = NULL;
+    int box_size = x->box_size;
+
+    pthread_mutex_lock(&app->lock);
+    PreparedMedia *m = get_current_media_locked(app);
+    if (m && m->frame_count > 0 && app->anim_frame_index >= 0 && app->anim_frame_index < m->frame_count) {
+        pixels = m->frames[app->anim_frame_index];
+    }
+    app->redraw_needed = false;
+    pthread_mutex_unlock(&app->lock);
+
+    if (!pixels) return;
+
+    unsigned char *upload = build_x11_upload_buffer(pixels, box_size, box_size);
+    if (!upload) return;
+
+    XImage *xi = XCreateImage(x->dpy, x->visual, (unsigned int)x->depth, ZPixmap,
+                              0, (char *)upload,
+                              (unsigned int)box_size, (unsigned int)box_size,
+                              32, box_size * 4);
+    if (!xi) {
+        free(upload);
+        return;
+    }
+
+    XPutImage(x->dpy, x->win, x->gc, xi, 0, 0, 0, 0,
+              (unsigned int)box_size, (unsigned int)box_size);
+    XFlush(x->dpy);
+    XDestroyImage(xi); /* frees upload too */
+}
+
+static void request_redraw(App *app) {
+    pthread_mutex_lock(&app->lock);
+    app->redraw_needed = true;
+    pthread_mutex_unlock(&app->lock);
+}
+
 static void switch_bank(App *app, int bank_index) {
-    bool changed = false;
     pthread_mutex_lock(&app->lock);
     if (bank_index >= 0 && bank_index < app->cfg.bank_count && app->cfg.banks[bank_index].ready) {
-        changed = (app->active_bank != bank_index);
         app->active_bank = bank_index;
-        app->redraw_needed = true;
+        app->state = AVATAR_IDLE;
+        app->prev_state = AVATAR_IDLE;
+        app->below_counter = 0;
         snprintf(app->status, sizeof(app->status), "Switched to bank %d", bank_index + 1);
+        on_state_changed_locked(app);
     }
     pthread_mutex_unlock(&app->lock);
-    if (changed) XRaiseWindow(app->x11.dpy, app->x11.win);
 }
 
 static void handle_x11_hotkey(App *app, XKeyEvent *kev) {
     KeySym ks = XLookupKeysym(kev, 0);
     if (!(kev->state & ControlMask)) return;
-    if (ks == XK_1 || ks == XK_F1) {
-        switch_bank(app, 0);
-    } else if (ks == XK_2 || ks == XK_F2) {
-        switch_bank(app, 1);
-    }
+    if (ks == XK_1 || ks == XK_F1) switch_bank(app, 0);
+    else if (ks == XK_2 || ks == XK_F2) switch_bank(app, 1);
 }
 
 static void start_drag(App *app, XButtonEvent *ev) {
@@ -597,7 +966,6 @@ static void start_drag(App *app, XButtonEvent *ev) {
     if (ev->button != Button1) return;
     if (!(ev->state & ControlMask)) return;
     if (ev->x < 0 || ev->y < 0 || ev->x >= DRAG_HANDLE_SIZE || ev->y >= DRAG_HANDLE_SIZE) return;
-
     x->dragging = true;
     x->drag_start_root_x = ev->x_root;
     x->drag_start_root_y = ev->y_root;
@@ -607,12 +975,12 @@ static void start_drag(App *app, XButtonEvent *ev) {
 }
 
 static void continue_drag(App *app, XMotionEvent *ev) {
+    (void)app;
     X11State *x = &app->x11;
     if (!x->dragging) return;
     int dx = ev->x_root - x->drag_start_root_x;
     int dy = ev->y_root - x->drag_start_root_y;
     move_window_clamped(x, x->drag_start_win_x + dx, x->drag_start_win_y + dy);
-    (void)app;
 }
 
 static void stop_drag(App *app) {
@@ -622,13 +990,52 @@ static void stop_drag(App *app) {
     set_status(app, "Overlay moved");
 }
 
+static void maybe_advance_animation(App *app) {
+    pthread_mutex_lock(&app->lock);
+    PreparedMedia *m = get_current_media_locked(app);
+    if (!m || m->frame_count <= 1) {
+        pthread_mutex_unlock(&app->lock);
+        return;
+    }
+
+    uint64_t now = now_ms();
+    if (now < app->next_frame_deadline_ms) {
+        pthread_mutex_unlock(&app->lock);
+        return;
+    }
+
+    app->anim_frame_index++;
+    if (app->anim_frame_index >= m->frame_count) {
+        app->anim_frame_index = 0;
+        if (app->state == AVATAR_TALK) {
+            Bank *b = &app->cfg.banks[app->active_bank];
+            if (b->talk.count > 1) {
+                app->active_talk_variant = choose_variant_index(b->talk.count, DEFAULT_TALK_ALT_CHANCE);
+                m = get_current_media_locked(app);
+            }
+        } else if (app->state == AVATAR_SHOUT && app->cfg.shout.count > 1) {
+            app->active_shout_variant = choose_variant_index(app->cfg.shout.count, 50);
+            m = get_current_media_locked(app);
+        }
+    }
+
+    if (m && m->frame_count > 0) {
+        unsigned int delay = m->delays_ms[app->anim_frame_index];
+        if (delay < 10) delay = 10;
+        app->next_frame_deadline_ms = now + delay;
+        app->redraw_needed = true;
+    }
+    pthread_mutex_unlock(&app->lock);
+}
+
 static void *audio_thread_main(void *arg) {
     App *app = (App *)arg;
 
-    pa_sample_spec ss;
-    ss.format = PA_SAMPLE_S16LE;
-    ss.rate = AUDIO_RATE;
-    ss.channels = AUDIO_CHANNELS;
+    pa_sample_spec ss = {
+        .format = PA_SAMPLE_S16LE,
+        .rate = AUDIO_RATE,
+        .channels = AUDIO_CHANNELS
+    };
 
     pa_buffer_attr attr;
     memset(&attr, 0xFF, sizeof(attr));
@@ -658,8 +1065,7 @@ static void *audio_thread_main(void *arg) {
             break;
         }
 
-        double sum = 0.0;
-        double peak = 0.0;
+        double sum = 0.0, peak = 0.0;
         for (size_t i = 0; i < AUDIO_FRAME_SAMPLES; ++i) {
             double v = (double)buffer[i] / 32768.0;
             double a = fabs(v);
@@ -668,40 +1074,47 @@ static void *audio_thread_main(void *arg) {
         }
         double rms = sqrt(sum / (double)AUDIO_FRAME_SAMPLES);
 
-        bool changed = false;
         pthread_mutex_lock(&app->lock);
-        bool old_speaking = app->speaking;
-
         app->current_level = rms;
         app->peak_level = peak;
         app->frames_seen++;
 
-        if (rms >= app->cfg.threshold) {
+        AvatarState old_state = app->state;
+        AvatarState new_state = old_state;
+
+        bool has_shout = (app->cfg.shout.count > 0);
+        if (has_shout && (peak >= app->cfg.shout_threshold || rms >= app->cfg.shout_threshold)) {
+            new_state = AVATAR_SHOUT;
+            app->below_counter = 0;
+            above_count = AUDIO_ATTACK_FRAMES;
+        } else if (rms >= app->cfg.threshold || peak >= app->cfg.threshold * 1.35) {
             above_count++;
             app->below_counter = 0;
-            if (above_count >= AUDIO_ATTACK_FRAMES) {
-                app->speaking = true;
-            }
+            if (above_count >= AUDIO_ATTACK_FRAMES) new_state = AVATAR_TALK;
         } else {
             above_count = 0;
-            if (app->speaking) {
+            if (old_state != AVATAR_IDLE) {
                 if (app->release_frames == 0) {
-                    app->speaking = false;
+                    new_state = AVATAR_IDLE;
                     app->below_counter = 0;
                 } else {
                     app->below_counter++;
                     if (app->below_counter >= app->release_frames) {
-                        app->speaking = false;
+                        new_state = AVATAR_IDLE;
                         app->below_counter = 0;
                     }
                 }
             } else {
                 app->below_counter = 0;
+                new_state = AVATAR_IDLE;
             }
         }
 
-        changed = (old_speaking != app->speaking);
-        if (changed) app->redraw_needed = true;
+        if (new_state != old_state) {
+            app->prev_state = old_state;
+            app->state = new_state;
+            on_state_changed_locked(app);
+        }
         pthread_mutex_unlock(&app->lock);
     }
 
@@ -714,13 +1127,13 @@ static void draw_ui(App *app) {
     mvprintw(0, 0, "voxframe | q quit | 1/2/F1/F2 local | Ctrl+1/Ctrl+2 global");
     mvprintw(1, 0, "Move overlay: hold Ctrl and drag the invisible upper-left %dx%d corner", DRAG_HANDLE_SIZE, DRAG_HANDLE_SIZE);
     mvprintw(2, 0, "-v return speed: %d (0=instant, 10=slowest)", app->cfg.return_speed);
-    mvprintw(3, 0, "Box size: %d px", app->cfg.box_size);
-    mvprintw(4, 0, "Threshold: %.4f", app->cfg.threshold);
-    mvprintw(5, 0, "Device: %s", app->cfg.device_name ? app->cfg.device_name : "(default)");
+    mvprintw(3, 0, "Threshold: %.4f | Shout threshold: %.4f | Box size: %d px",
+             app->cfg.threshold, app->cfg.shout_threshold, app->cfg.box_size);
+    mvprintw(4, 0, "Device: %s", app->cfg.device_name ? app->cfg.device_name : "(default)");
 
     pthread_mutex_lock(&app->lock);
     int bank = app->active_bank + 1;
-    bool speaking = app->speaking;
+    AvatarState state = app->state;
     double level = app->current_level;
     double peak = app->peak_level;
     unsigned long frames = app->frames_seen;
@@ -729,15 +1142,24 @@ static void draw_ui(App *app) {
     int win_x = app->x11.win_x;
     int win_y = app->x11.win_y;
     unsigned int release_frames = app->release_frames;
+    int anim_frame_index = app->anim_frame_index;
+    PreparedMedia *m = get_current_media_locked(app);
+    char media_path[MAX_PATH_LEN] = "(none)";
+    int media_frames = 0;
+    if (m) {
+        snprintf(media_path, sizeof(media_path), "%s", m->path);
+        media_frames = m->frame_count;
+    }
     pthread_mutex_unlock(&app->lock);
 
-    mvprintw(7, 0, "Active bank: %d", bank);
-    mvprintw(8, 0, "State: %s", speaking ? "TALKING" : "IDLE");
-    mvprintw(9, 0, "RMS level: %.5f", level);
-    mvprintw(10, 0, "Peak level: %.5f", peak);
-    mvprintw(11, 0, "Audio frames: %lu", frames);
-    mvprintw(12, 0, "Window position: x=%d y=%d", win_x, win_y);
-    mvprintw(13, 0, "Release frames: %u", release_frames);
+    const char *state_name = (state == AVATAR_IDLE) ? "IDLE" :
+                             (state == AVATAR_TALK) ? "TALK" : "SHOUT";
+
+    mvprintw(6, 0, "Active bank: %d | State: %s | Release frames: %u", bank, state_name, release_frames);
+    mvprintw(7, 0, "RMS: %.5f | Peak: %.5f | Audio frames: %lu", level, peak, frames);
+    mvprintw(8, 0, "Window position: x=%d y=%d", win_x, win_y);
+    mvprintw(9, 0, "Current media: %s", media_path);
+    mvprintw(10, 0, "Animation frame: %d / %d", anim_frame_index + 1, media_frames > 0 ? media_frames : 1);
 
     int bar_w = COLS > 20 ? COLS - 20 : 10;
     if (bar_w > 60) bar_w = 60;
@@ -745,16 +1167,17 @@ static void draw_ui(App *app) {
     if (fill > bar_w) fill = bar_w;
     if (fill < 0) fill = 0;
 
-    mvprintw(15, 0, "Mic:");
-    mvaddch(15, 5, '[');
+    mvprintw(12, 0, "Mic:");
+    mvaddch(12, 5, '[');
     for (int i = 0; i < bar_w; ++i) addch(i < fill ? '#' : ' ');
     addch(']');
 
-    mvprintw(17, 0, "Bank 1 idle: %s", app->cfg.banks[0].idle.path[0] ? app->cfg.banks[0].idle.path : "(none)");
-    mvprintw(18, 0, "Bank 1 talk: %s", app->cfg.banks[0].talk.path[0] ? app->cfg.banks[0].talk.path : "(none)");
-    mvprintw(19, 0, "Bank 2 idle: %s", app->cfg.banks[1].idle.path[0] ? app->cfg.banks[1].idle.path : "(none)");
-    mvprintw(20, 0, "Bank 2 talk: %s", app->cfg.banks[1].talk.path[0] ? app->cfg.banks[1].talk.path : "(none)");
-    mvprintw(22, 0, "Status: %s", status);
+    mvprintw(14, 0, "Bank1 idle : %s", app->cfg.banks[0].idle.count > 0 ? app->cfg.banks[0].idle.items[0].path : "(none)");
+    mvprintw(15, 0, "Bank1 talk : %d media", app->cfg.banks[0].talk.count);
+    mvprintw(16, 0, "Bank2 idle : %s", app->cfg.banks[1].idle.count > 0 ? app->cfg.banks[1].idle.items[0].path : "(none)");
+    mvprintw(17, 0, "Bank2 talk : %d media", app->cfg.banks[1].talk.count);
+    mvprintw(18, 0, "Shout media: %d", app->cfg.shout.count);
+    mvprintw(20, 0, "Status: %s", status);
     refresh();
 }
 
@@ -764,31 +1187,41 @@ static void cleanup(App *app) {
 
     x11_shutdown(app);
 
-    for (int i = 0; i < MAX_BANKS; ++i) {
-        free_image(&app->cfg.banks[i].idle);
-        free_image(&app->cfg.banks[i].talk);
-        free_prepared(&app->cfg.banks[i].prepared);
-    }
+    for (int i = 0; i < MAX_BANKS; ++i) free_bank(&app->cfg.banks[i]);
+    free_media_group(&app->cfg.shout);
 
     free(app->cfg.device_name);
     app->cfg.device_name = NULL;
+
+    for (int i = 0; i < app->parsed.bank1_count; ++i) free(app->parsed.bank1_paths[i]);
+    for (int i = 0; i < app->parsed.shout_count; ++i) free(app->parsed.shout_paths[i]);
+    for (int i = 0; i < app->parsed.bank2_count; ++i) free(app->parsed.bank2_paths[i]);
+
     pthread_mutex_destroy(&app->lock);
 }
 
 static void print_usage(FILE *f) {
     fprintf(f,
-            "Usage:\n"
-            "  %s -i idle.png talk.png [-b idle2.png talk2.png] [-s 500] [-m] [-d pulse_source] [-t threshold] [-v 0..10]\n\n"
-            "Options:\n"
-            "  -i A B     bank 1 idle/talk PNGs\n"
-            "  -b A B     bank 2 idle/talk PNGs\n"
-            "  -s N|Npx   box size in pixels (default 500)\n"
-            "  -d NAME    PulseAudio source name\n"
-            "  -t VALUE   voice threshold, 0..1 (default 0.018)\n"
-            "  -v N       return speed to img1, 0..10 (0 instant, 10 slowest)\n"
-            "  -m         list microphones, choose one, then continue\n"
-            "  -h         help\n",
-            APP_NAME);
+        "Usage:\n"
+        "  %s -i idle [talk [talk_alt]] [-I shout1 [shout2]] [-b bank2_idle [bank2_talk]]\n"
+        "     [-s 500] [-m] [-d pulse_source] [-t threshold] [-v 0..10]\n\n"
+        "Options:\n"
+        "  -i files...   1..3 PNG/GIF media for bank 1:\n"
+        "                1st idle, 2nd talk, 3rd optional random talk variant\n"
+        "  -I files...   1..2 PNG/GIF media for shout state\n"
+        "  -b files...   1..2 PNG/GIF media for bank 2:\n"
+        "                1st idle, 2nd optional talk\n"
+        "  -s N|Npx      box size in pixels (default 500)\n"
+        "  -d NAME       PulseAudio source name\n"
+        "  -t VALUE      voice threshold 0..1 (default 0.018)\n"
+        "  -v N          return speed to idle 0..10 (0 instant, 10 slowest)\n"
+        "  -m            list microphones, choose one, then continue\n"
+        "  -h            help\n\n"
+        "Notes:\n"
+        "  - PNG and animated GIF are supported.\n"
+        "  - The overlay remains mostly click-through.\n"
+        "  - Hold Ctrl and drag the invisible upper-left corner to move it.\n",
+        APP_NAME);
 }
 
 static int list_microphones_interactive(MicDevice *devices, int max_devices) {
@@ -807,10 +1240,7 @@ static int list_microphones_interactive(MicDevice *devices, int max_devices) {
         char *driver = strtok_r(NULL, "\t", &saveptr);
         char *format = strtok_r(NULL, "\t", &saveptr);
         char *state = strtok_r(NULL, "\t\r\n", &saveptr);
-        (void)id;
-        (void)driver;
-        (void)format;
-
+        (void)id; (void)driver; (void)format;
         if (!name || !*name) continue;
 
         snprintf(devices[count].name, sizeof(devices[count].name), "%s", name);
@@ -845,8 +1275,18 @@ static int list_microphones_interactive(MicDevice *devices, int max_devices) {
     return choice;
 }
 
-static bool parse_args(int argc, char **argv, Config *cfg) {
+static bool dup_path(char **dst, const char *src) {
+    *dst = strdup(src);
+    return *dst != NULL;
+}
+
+static bool parse_args(int argc, char **argv, App *app) {
+    Config *cfg = &app->cfg;
+    ParsedPaths *pp = &app->parsed;
+
     memset(cfg, 0, sizeof(*cfg));
+    memset(pp, 0, sizeof(*pp));
+
     cfg->box_size = DEFAULT_BOX_SIZE;
     cfg->threshold = DEFAULT_THRESHOLD;
     cfg->return_speed = DEFAULT_RETURN_SPEED;
@@ -856,25 +1296,41 @@ static bool parse_args(int argc, char **argv, Config *cfg) {
             cfg->interactive_mic_select = true;
             i++;
         } else if (strcmp(argv[i], "-i") == 0) {
-            if (i + 2 >= argc) {
-                fprintf(stderr, "-i requires two PNG files\n");
+            char *paths[3] = {0};
+            int count = collect_media_args(argc, argv, i + 1, 3, paths);
+            if (count < 1) {
+                fprintf(stderr, "-i requires 1 to 3 PNG/GIF files\n");
                 return false;
             }
-            if (!load_png_rgba(argv[i + 1], &cfg->banks[0].idle)) return false;
-            if (!load_png_rgba(argv[i + 2], &cfg->banks[0].talk)) return false;
-            cfg->banks[0].ready = true;
-            if (cfg->bank_count < 1) cfg->bank_count = 1;
-            i += 3;
+            pp->bank1_count = count;
+            for (int k = 0; k < count; ++k) {
+                if (!dup_path(&pp->bank1_paths[k], paths[k])) return false;
+            }
+            i += 1 + count;
+        } else if (strcmp(argv[i], "-I") == 0) {
+            char *paths[2] = {0};
+            int count = collect_media_args(argc, argv, i + 1, 2, paths);
+            if (count < 1) {
+                fprintf(stderr, "-I requires 1 or 2 PNG/GIF files\n");
+                return false;
+            }
+            pp->shout_count = count;
+            for (int k = 0; k < count; ++k) {
+                if (!dup_path(&pp->shout_paths[k], paths[k])) return false;
+            }
+            i += 1 + count;
         } else if (strcmp(argv[i], "-b") == 0) {
-            if (i + 2 >= argc) {
-                fprintf(stderr, "-b requires two PNG files\n");
+            char *paths[2] = {0};
+            int count = collect_media_args(argc, argv, i + 1, 2, paths);
+            if (count < 1) {
+                fprintf(stderr, "-b requires 1 or 2 PNG/GIF files\n");
                 return false;
             }
-            if (!load_png_rgba(argv[i + 1], &cfg->banks[1].idle)) return false;
-            if (!load_png_rgba(argv[i + 2], &cfg->banks[1].talk)) return false;
-            cfg->banks[1].ready = true;
-            if (cfg->bank_count < 2) cfg->bank_count = 2;
-            i += 3;
+            pp->bank2_count = count;
+            for (int k = 0; k < count; ++k) {
+                if (!dup_path(&pp->bank2_paths[k], paths[k])) return false;
+            }
+            i += 1 + count;
         } else if (strcmp(argv[i], "-s") == 0) {
             if (i + 1 >= argc) {
                 fprintf(stderr, "-s requires a size\n");
@@ -927,20 +1383,58 @@ static bool parse_args(int argc, char **argv, Config *cfg) {
         }
     }
 
-    if (!cfg->banks[0].ready) {
-        fprintf(stderr, "You must provide at least bank 1 with -i idle.png talk.png\n");
+    if (pp->bank1_count < 1) {
+        fprintf(stderr, "You must provide at least bank 1 idle media with -i\n");
         return false;
     }
-    if (cfg->bank_count == 0 && cfg->banks[0].ready) cfg->bank_count = 1;
+
+    cfg->shout_threshold = cfg->threshold * 2.4;
+    if (cfg->shout_threshold > 0.90) cfg->shout_threshold = 0.90;
+    if (cfg->shout_threshold < cfg->threshold + 0.03) cfg->shout_threshold = cfg->threshold + 0.03;
+
+    return true;
+}
+
+static bool load_all_media_after_parse(App *app) {
+    Config *cfg = &app->cfg;
+    ParsedPaths *pp = &app->parsed;
+    int box_size = cfg->box_size;
+
+    /* bank 1 */
+    if (!append_media_to_group(&cfg->banks[0].idle, pp->bank1_paths[0], box_size)) return false;
+    for (int i = 1; i < pp->bank1_count; ++i) {
+        if (!append_media_to_group(&cfg->banks[0].talk, pp->bank1_paths[i], box_size)) return false;
+    }
+    if (cfg->banks[0].talk.count < 1) {
+        if (!append_media_to_group(&cfg->banks[0].talk, pp->bank1_paths[0], box_size)) return false;
+    }
+    cfg->banks[0].ready = true;
+    cfg->bank_count = 1;
+
+    /* shout */
+    for (int i = 0; i < pp->shout_count; ++i) {
+        if (!append_media_to_group(&cfg->shout, pp->shout_paths[i], box_size)) return false;
+    }
+
+    /* bank 2 */
+    if (pp->bank2_count > 0) {
+        if (!append_media_to_group(&cfg->banks[1].idle, pp->bank2_paths[0], box_size)) return false;
+        for (int i = 1; i < pp->bank2_count; ++i) {
+            if (!append_media_to_group(&cfg->banks[1].talk, pp->bank2_paths[i], box_size)) return false;
+        }
+        if (cfg->banks[1].talk.count < 1) {
+            if (!append_media_to_group(&cfg->banks[1].talk, pp->bank2_paths[0], box_size)) return false;
+        }
+        cfg->banks[1].ready = true;
+        cfg->bank_count = 2;
+    }
+
     return true;
 }
 
 static void handle_local_key(App *app, int ch) {
-    if (ch == '1' || ch == KEY_F(1)) {
-        switch_bank(app, 0);
-    } else if (ch == '2' || ch == KEY_F(2)) {
-        switch_bank(app, 1);
-    }
+    if (ch == '1' || ch == KEY_F(1)) switch_bank(app, 0);
+    else if (ch == '2' || ch == KEY_F(2)) switch_bank(app, 1);
 }
 
 static void sigint_handler(int sig) {
@@ -950,9 +1444,16 @@ static void sigint_handler(int sig) {
 
 int main(int argc, char **argv) {
     memset(&g_app, 0, sizeof(g_app));
+    srand((unsigned int)time(NULL));
 
-    if (!parse_args(argc, argv, &g_app.cfg)) {
+    if (!parse_args(argc, argv, &g_app)) {
         print_usage(stderr);
+        return 1;
+    }
+
+    if (!load_all_media_after_parse(&g_app)) {
+        fprintf(stderr, "Failed to load media.\n");
+        cleanup(&g_app); /* safe enough here */
         return 1;
     }
 
@@ -963,6 +1464,7 @@ int main(int argc, char **argv) {
             g_app.cfg.device_name = strdup(devices[choice - 1].name);
             if (!g_app.cfg.device_name) {
                 fprintf(stderr, "Out of memory\n");
+                cleanup(&g_app);
                 return 1;
             }
         }
@@ -970,20 +1472,19 @@ int main(int argc, char **argv) {
 
     if (pthread_mutex_init(&g_app.lock, NULL) != 0) {
         fprintf(stderr, "pthread_mutex_init failed\n");
+        cleanup(&g_app);
         return 1;
     }
 
     g_app.release_frames = compute_release_frames_from_speed(g_app.cfg.return_speed);
     g_app.running = 1;
     g_app.active_bank = 0;
+    g_app.state = AVATAR_IDLE;
+    g_app.prev_state = AVATAR_IDLE;
+    g_app.active_talk_variant = 0;
+    g_app.active_shout_variant = 0;
     g_app.redraw_needed = true;
     snprintf(g_app.status, sizeof(g_app.status), "Starting");
-
-    if (!prepare_all_frames(&g_app)) {
-        fprintf(stderr, "Could not prepare scaled frames\n");
-        cleanup(&g_app);
-        return 1;
-    }
 
     signal(SIGINT, sigint_handler);
     signal(SIGTERM, sigint_handler);
@@ -992,6 +1493,10 @@ int main(int argc, char **argv) {
         cleanup(&g_app);
         return 1;
     }
+
+    pthread_mutex_lock(&g_app.lock);
+    reset_animation_locked(&g_app);
+    pthread_mutex_unlock(&g_app.lock);
 
     if (pthread_create(&g_app.audio_thread, NULL, audio_thread_main, &g_app) != 0) {
         set_status(&g_app, "Cannot start audio thread");
@@ -1008,44 +1513,37 @@ int main(int argc, char **argv) {
 
     while (g_app.running) {
         int ch = getch();
-        if (ch == 'q' || ch == 'Q') {
-            g_app.running = 0;
-        } else if (ch != ERR) {
-            handle_local_key(&g_app, ch);
-        }
+        if (ch == 'q' || ch == 'Q') g_app.running = 0;
+        else if (ch != ERR) handle_local_key(&g_app, ch);
 
         while (g_app.x11.dpy && XPending(g_app.x11.dpy) > 0) {
             XEvent ev;
             XNextEvent(g_app.x11.dpy, &ev);
 
-            if (ev.type == Expose) {
-                request_redraw(&g_app);
-            } else if (ev.type == KeyPress) {
-                handle_x11_hotkey(&g_app, &ev.xkey);
-            } else if (ev.type == ButtonPress) {
-                start_drag(&g_app, &ev.xbutton);
-            } else if (ev.type == MotionNotify) {
-                continue_drag(&g_app, &ev.xmotion);
-            } else if (ev.type == ButtonRelease) {
-                stop_drag(&g_app);
-            } else if (ev.type == ConfigureNotify) {
+            if (ev.type == Expose) request_redraw(&g_app);
+            else if (ev.type == KeyPress) handle_x11_hotkey(&g_app, &ev.xkey);
+            else if (ev.type == ButtonPress) start_drag(&g_app, &ev.xbutton);
+            else if (ev.type == MotionNotify) continue_drag(&g_app, &ev.xmotion);
+            else if (ev.type == ButtonRelease) stop_drag(&g_app);
+            else if (ev.type == ConfigureNotify) {
                 g_app.x11.win_x = ev.xconfigure.x;
                 g_app.x11.win_y = ev.xconfigure.y;
             } else if (ev.type == ClientMessage) {
-                if ((Atom)ev.xclient.data.l[0] == g_app.x11.wm_delete) {
-                    g_app.running = 0;
-                }
+                if ((Atom)ev.xclient.data.l[0] == g_app.x11.wm_delete) g_app.running = 0;
             }
         }
 
-        bool redraw = false;
+        maybe_advance_animation(&g_app);
+
+        bool redraw;
         pthread_mutex_lock(&g_app.lock);
         redraw = g_app.redraw_needed;
         pthread_mutex_unlock(&g_app.lock);
         if (redraw) render_current_frame(&g_app);
 
         draw_ui(&g_app);
-        struct timespec ts = {0, UI_SLEEP_NS};
+
+        struct timespec ts = {0, LOOP_SLEEP_NS};
         nanosleep(&ts, NULL);
     }
 
